@@ -10,10 +10,10 @@ from sklearn.feature_extraction import DictVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 
-from features import make_features
+from features import make_features, signal
 from prices import candidates, choose
 
-THRESHOLD = 0.38
+THRESHOLD = 0.36
 VERTICALS = ("Goods", "Transport", "Realty", "Services")
 
 
@@ -33,7 +33,7 @@ def examples(rows):
             i, start, end = option
             price = messages[i]["text"][start:end]
             features.append(make_features(messages, row["vertical"], option, len(options), counts[i]))
-            mentions.append((row_index, price))
+            mentions.append((row_index, price, signal(messages[i]["text"], start, end)))
             labels.append(price == row.get("target"))
     return features, mentions, labels
 
@@ -43,14 +43,22 @@ def predict(model, rows, dataset, threshold):
     offers = [[] for _ in rows]
     if features:
         scores = model.predict_proba(features)[:, 1]
-        for (row_index, price), score, clues in zip(mentions, scores, features):
-            if clues["явный размер"] and not clues["есть денежная единица"]:
+        for (row_index, price, clue), score, details in zip(mentions, scores, features):
+            if clue < 0:
                 continue
-            if clues["явный бюджет"] and not clues["единица измерения"]:
-                score = max(score, threshold)
+            if details["явный бюджет"] and not details["единица измерения"]:
+                score = max(score, 0.38)
+            if clue > 0:
+                score = max(score, 0.84)
             if score >= threshold:
-                offers[row_index].append((price, score))
-    return [choose(options) for options in offers]
+                offers[row_index].append((price, score, clue))
+    answers = []
+    for row, options in zip(rows, offers):
+        if options and row["vertical"] == "Services":
+            best = max(score for _, score, _ in options)
+            options = [opt for opt in options if opt[2] > 0 or opt[1] >= 0.90 * best]
+        answers.append(choose([(price, score) for price, score, _ in options]))
+    return answers
 
 
 def evaluate(rows, answers):
