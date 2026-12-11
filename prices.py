@@ -97,3 +97,29 @@ def choose(offers):
         return value, probability
 
     return max(offers, key=key)[0]
+
+
+EXTRA_UNIT = re.compile(
+    r"\s*(?:/\s*(?:месяц|мес|сутки|час|м2|м²)|"
+    r"тысч|тыч|тисяч|тисич|тис|тыш|тиш|лур|лимон(?:а|ов)?|мр)\b", re.I
+)
+MILLIONS = re.compile(r"млн|мил|лям", re.I)
+THOUSANDS = re.compile(r"\s*(?:т\.?\s*р|тыс|тысяч|[кт])\b", re.I)
+
+
+def complete_price(price, messages):
+    if price == "NONE":
+        return price
+    forms = set()
+    for message in messages:
+        if message["side"] or price not in message["text"]:
+            continue
+        text = message["text"]
+        for start, end in candidates(text):
+            if text[start:end] != price:
+                continue
+            unit = EXTRA_UNIT.match(text, end)
+            if not unit and MILLIONS.search(price) and price[-1].isdecimal():
+                unit = THOUSANDS.match(text, end)
+            forms.add(text[start:unit.end()] if unit else price)
+    return forms.pop() if len(forms) == 1 else price
