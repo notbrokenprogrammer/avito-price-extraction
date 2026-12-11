@@ -13,7 +13,7 @@ from sklearn.pipeline import make_pipeline
 from features import make_features, signal
 from prices import candidates, choose
 
-THRESHOLD = 0.36
+CONTEXT_CATEGORIES = {"Services", "Transport"}
 VERTICALS = ("Goods", "Transport", "Realty", "Services")
 
 
@@ -38,18 +38,23 @@ def examples(rows):
     return features, mentions, labels
 
 
-def predict(model, rows, dataset, threshold):
+def predict(model, rows, dataset):
     features, mentions, _ = dataset
     offers = [[] for _ in rows]
     if features:
         scores = model.predict_proba(features)[:, 1]
         for (row_index, price, clue), score, details in zip(mentions, scores, features):
-            if clue < 0:
+            use_context = rows[row_index]["vertical"] in CONTEXT_CATEGORIES
+            if use_context:
+                if clue < 0:
+                    continue
+            elif details["явный размер"] and not details["есть денежная единица"]:
                 continue
             if details["явный бюджет"] and not details["единица измерения"]:
                 score = max(score, 0.38)
-            if clue > 0:
+            if use_context and clue > 0:
                 score = max(score, 0.84)
+            threshold = 0.36 if use_context else 0.38
             if score >= threshold:
                 offers[row_index].append((price, score, clue))
     answers = []
@@ -88,10 +93,10 @@ def main():
     )
     model.fit(x_train, y_train)
     val_data = examples(val)
-    evaluate(val, predict(model, val, val_data, threshold=THRESHOLD))
+    evaluate(val, predict(model, val, val_data))
     print("Обучение на train + val и прогноз для test.csv…", flush=True)
     model.fit(x_train + val_data[0], y_train + val_data[2])
-    answers = predict(model, test, examples(test), threshold=THRESHOLD)
+    answers = predict(model, test, examples(test))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", encoding="utf-8", newline="") as file:
         writer = csv.writer(file)
