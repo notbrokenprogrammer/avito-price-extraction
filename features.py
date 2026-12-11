@@ -1,0 +1,94 @@
+import re
+
+from prices import MASK
+
+TOKEN = re.compile(r"[а-яёa-z]+|\d+|[^\w\s]", re.I)
+
+LEFT_CUES = {
+    "предложение": r"(?:за|дам|даю|давай(?:те)?|предлагаю|предложить|возьму|заберу|готов отдать|по)\s*$",
+    "бюджет": r"(?:бюджет|рас+читыва|располагаю|на руках|у меня есть|в пределах|больше нет|максимум|потолок).{0,30}$",
+    "чужая цена": r"(?:в объявлении|предложили|раньше брал|покупал|скидк|доплат|доставк).{0,22}$",
+    "характеристика": r"(?:размер|площадь|пробег|высот|ширин|возраст|метраж|метров|модель).{0,12}$",
+}
+RIGHT_CUES = {
+    "покупка": r"^\W*(?:(?:я|можно|если|сегодня)\s+)?(?:заб[еи]р|забрал|возьм|отда|отдад|уступ|продад|куп|договор|готов|рассмотр|дам|даю|предлаг|интерес|устро)",
+    "лимит": r"^\W*(?:на руках|максимум|потолок|бюджет|больше нет|налич|могу предложить)",
+    "сравнение цен": r"^\W*(?:наш[её]л|видел|покупал|предлагали|доставк)",
+    "дорого": r"^\W*(?:(?:для меня|мне|это) )?(?:дорого|много|не потяну)",
+    "единица измерения": r"^\W*(?:кг|км|см|мм|лет|м²|кв|метр\w*|час\w*|недел\w*|минут\w*|год[ау]?|размер|месяц\w*|гб|штук\w*)\b",
+}
+
+def tokens(text):
+    clean = MASK.sub(" ", text.lower().replace("ё", "е"))
+    return ["#" if word.isdecimal() else word for word in TOKEN.findall(clean)]
+
+
+def add_words(features, name, words):
+    for word in words:
+        features[f"{name}:{word}"] = 1
+        features[f"{name}:основа={word[:4]}"] = 1
+    for first, second in zip(words, words[1:]):
+        features[f"{name}:{first[:5]} {second[:5]}"] = 1
+
+
+def make_features(messages, vertical, mention, total, in_message):
+    index, start, end = mention
+    text = messages[index]["text"]
+    price = text[start:end].lower()
+    before = tokens(text[:start])
+    after = tokens(text[end:])
+    form = re.sub(r"\d", "9", price)
+    digits = re.sub(r"\D", "", price)
+    features = {
+        "раздел": vertical,
+        "форма": form,
+        "единицы": re.sub(r"[\d.,\s]+", "", price),
+        "количество цифр": str(len(digits)),
+        "нулей в конце": str(len(digits) - len(digits.rstrip("0"))),
+        "одно число в реплике": in_message == 1,
+        "единственный кандидат": total == 1,
+        "само число": price,
+        "длина диалога": str(min(len(messages), 10)),
+        "позиция": str(min(index, 6)),
+        "последнее сообщение": index == len(messages) - 1,
+        "цена занимает всю реплику": not text[:start].strip(" .,!?") and not text[end:].strip(" .,!?"),
+        "первое сообщение": index == 0,
+        "вопрос после цены": text[end:].lstrip().startswith("?"),
+        "буква сразу справа": text[end:end + 1].isalpha(),
+    }
+    for rules, fragment in ((LEFT_CUES, text[:start].lower()), (RIGHT_CUES, text[end:].lower())):
+        for name, pattern in rules.items():
+            features[name] = bool(re.search(pattern, fragment))
+    features["кандидатов в реплике"] = str(min(in_message, 6))
+    features["кандидатов в диалоге"] = str(min(total, 8))
+    features["есть денежная единица"] = bool(re.search(r"[₽$€]|тыс|руб|млн|[ркт]$", price))
+    features["есть вопрос"] = "?" in text
+    add_words(features, "реплика", before + ["цена"] + after)
+    left, right = text[:start].lower().rstrip(), text[end:].lower().lstrip()
+    features["явный бюджет"] = bool(
+        re.search(r"(?:бюджет|располагаю|рассчитывал[аи]?|на руках|могу предложить|пределах)"
+                  r"(?:\s+(?:на услугу|на|до|около|всего|максимум|примерно|есть|сумма)){0,3}\s*[:—-]?\s*$", left)
+        or re.match(r"^(?:это )?(?:бюджет|мой предел|на руках|потолок|уложиться)\b", right)
+    )
+    features["явный размер"] = bool(re.search(r"(?:метров|размер|пробег|рост|ширина|высота)\s*$", left))
+    previous = messages[index - 1]["text"].lower() if index else ""
+    following = messages[index + 1]["text"].lower() if index + 1 < len(messages) else ""
+    features["спросили бюджет"] = bool(re.search(r"бюджет|какую сумм|какую цен|сколько готовы|сколько хотите|ваша цена", previous))
+    features["ответ на торг"] = bool(re.search(r"дешево|мало|торг|не отдам|не продам|дорого|не интересно", following))
+    features["столько денег"] = bool(re.search(r"уложить|могу заплатить|больше нет|есть на руках|мой предел", text.lower()))
+    for side, words in (("слева", before[::-1]), ("справа", after)):
+        features[f"длина {side}"] = str(min(len(words), 8))
+        add_words(features, side, words[:12])
+        for pos, word in enumerate(words[:4]):
+            features[f"{side} {pos}"] = word
+            features[f"{side} {pos} основа"] = word[:4]
+    for length in (2, 4, 6):
+        features[f"символы до {length}"] = text[:start].lower().rstrip()[-length:]
+        features[f"символы после {length}"] = text[end:].lower().lstrip()[:length]
+    other_words = [word for j, msg in enumerate(messages) if j != index and not msg["side"]
+                   for word in tokens(msg["text"])]
+    add_words(features, "диалог", other_words[:100])
+    for offset, name in ((-1, "предыдущая"), (1, "следующая")):
+        if 0 <= index + offset < len(messages):
+            add_words(features, name, tokens(messages[index + offset]["text"])[:45])
+    return features

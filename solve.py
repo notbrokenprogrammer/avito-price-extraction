@@ -1,0 +1,96 @@
+"""Найти предложения покупателей и записать их в формате Stepik."""
+
+import argparse
+import csv
+import json
+from collections import Counter
+from pathlib import Path
+
+from sklearn.feature_extraction import DictVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+
+from features import make_features
+from prices import candidates, choose
+
+THRESHOLD = 0.38
+VERTICALS = ("Goods", "Transport", "Realty", "Services")
+
+
+def read_csv(path):
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        return list(csv.DictReader(file))
+
+
+def examples(rows):
+    features, mentions, labels = [], [], []
+    for row_index, row in enumerate(rows):
+        messages = json.loads(row["payload"])
+        options = [(i, a, b) for i, message in enumerate(messages) if not message["side"]
+                   for a, b in candidates(message["text"])]
+        counts = Counter(i for i, _, _ in options)
+        for option in options:
+            i, start, end = option
+            price = messages[i]["text"][start:end]
+            features.append(make_features(messages, row["vertical"], option, len(options), counts[i]))
+            mentions.append((row_index, price))
+            labels.append(price == row.get("target"))
+    return features, mentions, labels
+
+
+def predict(model, rows, dataset, threshold):
+    features, mentions, _ = dataset
+    offers = [[] for _ in rows]
+    if features:
+        scores = model.predict_proba(features)[:, 1]
+        for (row_index, price), score, clues in zip(mentions, scores, features):
+            if clues["явный размер"] and not clues["есть денежная единица"]:
+                continue
+            if clues["явный бюджет"] and not clues["единица измерения"]:
+                score = max(score, threshold)
+            if score >= threshold:
+                offers[row_index].append((price, score))
+    return [choose(options) for options in offers]
+
+
+def evaluate(rows, answers):
+    scores = []
+    for vertical in VERTICALS:
+        pairs = [(r["target"], a) for r, a in zip(rows, answers) if r["vertical"] == vertical]
+        correct = sum(t == a and t != "NONE" for t, a in pairs)
+        gold = sum(t != "NONE" for t, a in pairs)
+        predicted = sum(a != "NONE" for t, a in pairs)
+        score = 2 * correct / (gold + predicted) if gold + predicted else 0
+        scores.append(score)
+        print(f"{vertical:10s} {score:.4f}")
+    print(f"macro-F1   {sum(scores) / len(scores):.4f}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=Path("data"))
+    parser.add_argument("--output", type=Path, default=Path("answer.csv"))
+    args = parser.parse_args()
+    train, val, test = [read_csv(args.data / name) for name in ("train.csv", "val.csv", "test.csv")]
+    print("Обучение на train.csv…", flush=True)
+    x_train, _, y_train = examples(train)
+    model = make_pipeline(
+        DictVectorizer(),
+        LogisticRegression(C=0.2, solver="liblinear", max_iter=160, random_state=21),
+    )
+    model.fit(x_train, y_train)
+    val_data = examples(val)
+    evaluate(val, predict(model, val, val_data, threshold=THRESHOLD))
+    print("Обучение на train + val и прогноз для test.csv…", flush=True)
+    model.fit(x_train + val_data[0], y_train + val_data[2])
+    answers = predict(model, test, examples(test), threshold=THRESHOLD)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(["chat_id", "target_price"])
+        writer.writerows((row["chat_id"], answer) for row, answer in zip(test, answers))
+    print(f"Готово: {args.output}, строк: {len(answers)}")
+
+
+if __name__ == "__main__":
+    main()
